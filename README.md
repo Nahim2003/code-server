@@ -175,7 +175,7 @@ Authenticate to ECR:
 
 ```
 aws ecr get-login-password --region us-east-1 \
-| docker login --username AWS --password-stdin 764283926008.dkr.ecr.us-east-1.amazonaws.com
+| docker login --username AWS --password-stdin <ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com
 ```
 
 Build and push the container:
@@ -184,10 +184,10 @@ Build and push the container:
 docker buildx build --platform linux/amd64 -t ecs-codeserver:vX .
 
 docker tag ecs-codeserver:vX \
-764283926008.dkr.ecr.us-east-1.amazonaws.com/ecs-codeserver:vX
+<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/ecs-codeserver:vX
 
 docker push \
-764283926008.dkr.ecr.us-east-1.amazonaws.com/ecs-codeserver:vX
+<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/ecs-codeserver:vX
 ```
 
 ---
