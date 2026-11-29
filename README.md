@@ -85,18 +85,21 @@ http://localhost:8080
 │   ├── deploy-infra.yml
 │   └── destroy-infra.yml
 ├── infra
+│   ├── environments
+│   │   └── dev.tfvars
 │   ├── modules
+│   │   ├── acm
 │   │   ├── alb
 │   │   ├── ecs
+│   │   ├── iam
 │   │   └── vpc
-│   ├── acm.tf
 │   ├── backend.tf
-│   ├── ecs_exec.tf
-│   ├── iam.tf
+│   ├── dns.tf
 │   ├── main.tf
+│   ├── oidc.tf
 │   ├── outputs.tf
 │   ├── provider.tf
-│   ├── variables.tf
+│   └── variables.tf
 ├── wrapper
 │   ├── code-server
 │   ├── package.json
@@ -108,25 +111,26 @@ http://localhost:8080
 
 ---
 
-# Deployment Flow
+## Deployment Flow
 
-1. A Docker image is built for the code-server application.
-2. The image is pushed to **Amazon ECR**.
-3. **Terraform** provisions the AWS infrastructure including:
-   - VPC
-   - public subnets
-   - Application Load Balancer
-   - ECS cluster and service
-   - Route53 DNS configuration
-   - ACM certificate
-4. The ECS Fargate service pulls the container image from ECR.
-5. The Application Load Balancer routes HTTPS traffic to ECS tasks.
-6. The container runs **code-server on port 8080**.
-7. ALB health checks ensure the container is healthy.
+1. The S3 state bucket and the ECR repository are created once and persist between deployments.
+2. Terraform creates the GitHub OIDC role, which GitHub Actions assumes to authenticate to AWS.
+3. Terraform provisions the AWS infrastructure:
+   - VPC and two public subnets across two availability zones
+   - Application Load Balancer with an HTTPS listener
+   - ACM certificate, validated through DNS
+   - ECS cluster, task definition and Fargate service
+   - IAM roles for ECS task execution
+   - Route 53 alias record pointing `tm.nahim-dev.com` at the load balancer
+4. A Docker image is built and pushed to Amazon ECR.
+5. The ECS Fargate service pulls the image from ECR.
+6. The Application Load Balancer routes HTTPS traffic to the ECS task.
+7. The container runs code-server on port 8080.
+8. ALB health checks on `/login` confirm the container is healthy.
 
 ---
 
-# Key Configuration
+## Key Configuration
 
 code-server bind address:
 
@@ -148,7 +152,16 @@ Path: /login
 Success codes: 200-399
 ```
 
-HTTPS is terminated at the **Application Load Balancer using ACM certificates**.
+ECS task size:
+
+```
+CPU: 256 (0.25 vCPU)
+Memory: 512 MB
+```
+
+> 512 MB turned out to be too small for code-server. The task was OOM-killed during use, which caused 503 errors from the load balancer until ECS replaced it. Increase the CPU and memory in the ECS module's task definition (Fargate only allows certain CPU and memory pairs) for stable use.
+
+HTTPS is terminated at the Application Load Balancer using ACM certificates.
 
 Docker image is built for:
 
@@ -160,12 +173,124 @@ This is required for ECS Fargate.
 
 ---
 
-# Deploy Infrastructure
+## Deploy Infrastructure
+
+The infrastructure is deployed with Terraform and GitHub Actions. GitHub Actions authenticates to AWS using OIDC, so no long-lived AWS access keys are stored in GitHub.
+
+### Prerequisites
+
+- AWS CLI configured with credentials that can create IAM, ECS, ALB, VPC, ACM and Route 53 resources
+- Terraform installed
+- A public Route 53 hosted zone for your domain (this project uses `nahim-dev.com`)
+- An S3 bucket for Terraform state, matching the name in `infra/backend.tf`:
+
+```bash
+aws s3api create-bucket --bucket ecs-codeserver-tf-state-nahim --region us-east-1
+aws s3api put-bucket-versioning --bucket ecs-codeserver-tf-state-nahim \
+  --versioning-configuration Status=Enabled
+```
+
+### Step 1: Create the ECR repository
+
+Terraform does not manage the ECR repository, so it must exist before the image is pushed. It is created once and survives `terraform destroy`.
+
+```bash
+aws ecr create-repository --repository-name ecs-codeserver --region us-east-1
+```
+
+### Step 2: Create the GitHub OIDC role
+
+The OIDC provider and IAM role let GitHub Actions assume a role in AWS. Create just these three resources first:
+
+```bash
+cd infra
+terraform init
+terraform apply \
+  -target=aws_iam_openid_connect_provider.github \
+  -target=aws_iam_role.github_actions \
+  -target=aws_iam_role_policy_attachment.github_actions_admin
+```
+
+The role ARN is printed as `github_actions_role_arn`:
 
 ```
-terraform init
-terraform apply
+arn:aws:iam::<ACCOUNT_ID>:role/github-actions-code-server
 ```
+
+### Step 3: Configure GitHub secrets and variables
+
+In the repository, go to **Settings → Secrets and variables → Actions**.
+
+**Secrets**
+
+| Name | Value |
+|---|---|
+| `AWS_ROLE_ARN` | The role ARN from Step 2 |
+| `CODE_SERVER_PASSWORD` | The password used to log in to code-server |
+
+**Variables** (under the Variables tab)
+
+| Name | Value |
+|---|---|
+| `AWS_REGION` | `us-east-1` |
+| `ECR_REPOSITORY` | `ecs-codeserver` |
+| `ECS_CLUSTER` | `ecs-codeserver-tf-cluster` |
+| `ECS_SERVICE` | `ecs-codeserver-tf-service` |
+
+> Type each value by hand. Pasting can add a hidden trailing newline, which breaks the AWS CLI commands in the workflows.
+
+### Step 4: Deploy the infrastructure
+
+In **GitHub → Actions**, run **Deploy Infrastructure** from `main` and wait for it to finish. This provisions the VPC, subnets, Application Load Balancer, ACM certificate, ECS cluster and service, IAM roles, and the Route 53 alias record for `tm.nahim-dev.com`.
+
+> Pushing changes under `infra/` also triggers this workflow automatically.
+
+### Step 5: Build and push the Docker image
+
+Run **Build and Push Docker Image** from `main`. It builds the image, pushes it to ECR, forces a new ECS deployment, and polls `/login` until the service is healthy.
+
+### Step 6: Verify
+
+```bash
+curl -I https://tm.nahim-dev.com/login
+
+aws ecs describe-services --region us-east-1 \
+  --cluster ecs-codeserver-tf-cluster \
+  --services ecs-codeserver-tf-service \
+  --query "services[0].runningCount"
+```
+
+`runningCount` should be `1`, and the target group should show one healthy target.
+
+### Step 7: Tear down
+
+Destroy locally to avoid billing. The destroy workflow can fail on long runs because its temporary OIDC credentials expire.
+
+```bash
+cd infra
+terraform destroy
+```
+
+Then confirm nothing is left running:
+
+```bash
+for region in us-east-1 eu-west-1 eu-west-2; do
+  echo "=== $region ==="
+  aws elbv2 describe-load-balancers --region $region \
+    --query "LoadBalancers[].[LoadBalancerName,State.Code]" --output text
+  aws ec2 describe-nat-gateways --region $region \
+    --filter "Name=state,Values=available" \
+    --query "NatGateways[].[NatGatewayId,State]" --output text
+  aws ec2 describe-vpcs --region $region \
+    --filters "Name=isDefault,Values=false" \
+    --query "Vpcs[].[VpcId,State]" --output text
+done
+aws ecs list-clusters --region us-east-1 --output text
+```
+
+Empty output means all billable resources are gone. Destroying also removes the OIDC role, so repeat Step 2 on the next deployment.
+
+
 
 ---
 
@@ -222,6 +347,8 @@ aws elbv2 describe-target-health \
 
 # Live Demo
 
+The deployment at `https://tm.nahim-dev.com` is torn down between sessions to avoid AWS charges, so the link only works while the infrastructure is running. See the screenshots and recording below.
+
 Demo recording:
 
 
@@ -232,19 +359,25 @@ Demo recording:
 
 ---
 
-# CI/CD Pipeline
+## CI/CD Pipeline
 
-The project uses **GitHub Actions** to automate deployments.
+The project uses **GitHub Actions** with three workflows. They authenticate to AWS using **OIDC**: each run assumes an IAM role and receives temporary credentials, so no long-lived AWS access keys are stored in GitHub.
+
+Workflows:
+
+1. **Deploy Infrastructure** runs manually, or on a push that changes `infra/**`. It runs `terraform fmt -check`, `validate`, `plan` and `apply`, then forces an ECS deployment and health-checks the site.
+2. **Build and Push Docker Image** runs manually, or on any push to `main`. It builds the Docker image, pushes it to ECR tagged `latest` and with the commit SHA, forces an ECS deployment, then polls `/login` until it returns 200.
+3. **Destroy Infrastructure** runs manually and runs `terraform destroy`.
 
 Pipeline flow:
 
-1. Push code to `main`
-2. GitHub Actions builds the Docker image
-3. The image is pushed to **Amazon ECR**
-4. ECS service deploys the new container
-5. Health checks confirm the application is running
+1. Authenticate to AWS by assuming the GitHub OIDC role
+2. Provision or update the infrastructure with Terraform
+3. Build the image and push it to Amazon ECR
+4. Force a new ECS deployment so the service pulls the new image
+5. Poll `https://tm.nahim-dev.com/login` until the application reports healthy
 
-This enables automated end-to-end deployment.
+> **Note:** the destroy workflow can fail on long runs because the temporary OIDC credentials expire mid-destroy. Teardown is done locally with `terraform destroy` instead.
 
 ---
 
@@ -295,18 +428,22 @@ These debugging sessions improved my understanding of:
 
 ---
 
-# Future Improvements
+## Future Improvements
 
-- Add Terraform **plan pipeline**
-- Implement **CloudWatch monitoring and alarms**
-- Configure **ECS service autoscaling**
-- Deploy ECS tasks in **private subnets**
-- Add **AWS WAF** in front of the ALB
+- Move the OIDC resources into a separate Terraform state, so `terraform destroy` doesn't remove them
+- Manage the ECR repository in Terraform
+- Right-size the ECS task memory (512 MB was too small for code-server)
+- Add a Terraform plan pipeline for pull requests
+- Restrict the GitHub Actions role from `AdministratorAccess` to least-privilege permissions
+- Implement CloudWatch monitoring and alarms
+- Configure ECS service autoscaling
+- Deploy ECS tasks in private subnets
+- Add AWS WAF in front of the ALB
 
 ---
 
-# Deployment Status
+## Deployment Status
 
-This project was successfully deployed to **AWS ECS Fargate behind an Application Load Balancer with HTTPS using Route53 and ACM**.
+This project was successfully deployed to AWS ECS Fargate behind an Application Load Balancer with HTTPS, using Route 53 and ACM. It was last deployed and verified on 23 November 2026.
 
-The infrastructure has since been **destroyed to avoid ongoing AWS charges**, but the full Terraform configuration, CI/CD pipelines, and project documentation remain available in this repository.
+The infrastructure has since been destroyed to avoid ongoing AWS charges, but the full Terraform configuration, CI/CD pipelines and documentation remain in this repository.
