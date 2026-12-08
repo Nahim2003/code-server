@@ -306,13 +306,13 @@ aws ecr get-login-password --region us-east-1 \
 Build and push the container:
 
 ```
-docker buildx build --platform linux/amd64 -t ecs-codeserver:vX .
+docker buildx build --platform linux/amd64 -t ecs-codeserver:latest .
 
-docker tag ecs-codeserver:vX \
-<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/ecs-codeserver:vX
+docker tag ecs-codeserver:latest \
+<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/ecs-codeserver:latest
 
 docker push \
-<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/ecs-codeserver:vX
+<ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/ecs-codeserver:latest
 ```
 
 ---
